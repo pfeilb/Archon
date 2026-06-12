@@ -17,6 +17,8 @@ description: |
 
   NOT for: Executing existing plans (use archon-plan-to-pr), quick fixes, standalone reviews.
 
+provider: claude
+
 nodes:
   # ═══════════════════════════════════════════════════════════════════
   # PHASE 0: CREATE PLAN

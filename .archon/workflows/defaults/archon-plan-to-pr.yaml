@@ -16,6 +16,8 @@ description: |
 
   NOT for: Creating plans from scratch (use archon-idea-to-pr), quick fixes, standalone reviews.
 
+provider: claude
+
 nodes:
   # ═══════════════════════════════════════════════════════════════════
   # PHASE 1: SETUP

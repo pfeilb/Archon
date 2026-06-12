@@ -1,0 +1,245 @@
+name: archon-self-improve
+description: |
+  Use when: You want Archon to analyze a prior workflow run and propose improvements
+  to its own workflow YAML definitions or command files.
+  Triggers: "self-improve", "improve workflow", "analyze run", "bootstrap improve".
+  NOT for: General code review, PR review, issue fixes, or new feature development.
+
+  Analyzes a single workflow run (by run ID) using parallel efficiency and
+  information-flow agents, synthesizes concrete improvement suggestions, presents
+  them to a human approval gate, then applies approved edits and regenerates the
+  bundled defaults.
+
+provider: claude
+interactive: true
+
+nodes:
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 1: LOAD RUN DATA
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: load-run-data
+    bash: |
+      set -euo pipefail
+      RUN_ID="$ARGUMENTS"
+      if [ -z "$RUN_ID" ]; then
+        echo "ERROR: No run ID provided. Usage: archon self-improve <run-id>" >&2
+        exit 1
+      fi
+
+      # Find the JSONL log for this run — search sibling of current LOG_DIR
+      LOG_FILE=$(find "$(dirname "$LOG_DIR")" -name "${RUN_ID}.jsonl" -maxdepth 2 2>/dev/null | head -1)
+      if [ -z "$LOG_FILE" ]; then
+        echo "ERROR: Log file not found for run ID: $RUN_ID" >&2
+        echo "Searched in: $(dirname "$LOG_DIR")" >&2
+        exit 1
+      fi
+
+      echo "=== RUN ID: $RUN_ID ==="
+      echo "=== LOG FILE: $LOG_FILE ==="
+      echo ""
+      echo "=== WORKFLOW SUMMARY ==="
+      # Extract key fields: workflow name, total duration, node timings
+      jq -r '
+        select(.type == "workflow_start") | "Workflow: \(.workflow_name) | Started: \(.ts)"
+      ' "$LOG_FILE" 2>/dev/null || true
+
+      echo ""
+      echo "=== NODE TIMINGS (sorted by duration_ms desc) ==="
+      jq -r '
+        select(.type == "node_complete") |
+        "\(.duration_ms // 0)ms \(.step) tokens_in=\(.tokens.input // 0) tokens_out=\(.tokens.output // 0)"
+      ' "$LOG_FILE" 2>/dev/null | sort -rn | head -20
+
+      echo ""
+      echo "=== NODE ERRORS ==="
+      jq -r '
+        select(.type == "node_error") |
+        "ERROR in \(.step): \(.error // "unknown")"
+      ' "$LOG_FILE" 2>/dev/null || echo "(none)"
+
+      echo ""
+      echo "=== FULL LOG (truncated to 8000 chars) ==="
+      cat "$LOG_FILE" | head -c 8000
+    timeout: 30000
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 2: PARALLEL ANALYSIS
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: analyze-efficiency
+    prompt: |
+      You are an Archon workflow efficiency analyst. Analyze the run log below and
+      identify nodes with performance problems.
+
+      **Run Log:**
+      $load-run-data.output
+
+      **Flag nodes that:**
+      - Took more than 120 seconds (`duration_ms > 120000`)
+      - Used more than 10,000 output tokens
+      - Failed or errored
+      - Had unexpectedly low token counts (suggesting the model bailed early)
+      - Are prompt nodes that could be bash nodes instead (deterministic work sent to AI)
+
+      For each finding, cite the specific log line or metric as evidence.
+      Suggest a concrete YAML change (e.g., add `idle_timeout`, change `model`, split node,
+      add `allowed_tools: []`, convert to bash).
+    model: haiku
+    allowed_tools: []
+    depends_on: [load-run-data]
+    context: fresh
+    output_format:
+      type: object
+      properties:
+        findings:
+          type: array
+          items:
+            type: object
+            properties:
+              node_id: { type: string }
+              issue: { type: string }
+              evidence: { type: string }
+              suggestion: { type: string }
+              yaml_change: { type: string }
+            required: [node_id, issue, evidence, suggestion]
+      required: [findings]
+
+  - id: analyze-info-flow
+    prompt: |
+      You are an Archon workflow information-flow analyst. Analyze the run log below
+      and identify data-flow problems between nodes.
+
+      **Run Log:**
+      $load-run-data.output
+
+      **Flag issues like:**
+      - A downstream node receiving empty or truncated `$nodeId.output` from upstream
+      - A node that ignores useful output from a prior node (missed context)
+      - Missing `output_format` on a node whose output is consumed by downstream structured parsing
+      - `depends_on` edges that are missing (nodes that should wait but don't)
+      - `trigger_rule` that should be `one_success` instead of `all_success` (or vice versa)
+
+      For each finding, cite the specific log evidence.
+      Suggest a concrete YAML change.
+    model: haiku
+    allowed_tools: []
+    depends_on: [load-run-data]
+    context: fresh
+    output_format:
+      type: object
+      properties:
+        findings:
+          type: array
+          items:
+            type: object
+            properties:
+              upstream_node: { type: string }
+              downstream_node: { type: string }
+              issue: { type: string }
+              evidence: { type: string }
+              suggestion: { type: string }
+              yaml_change: { type: string }
+            required: [upstream_node, downstream_node, issue, evidence, suggestion]
+      required: [findings]
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 3: SYNTHESIZE
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: synthesize
+    prompt: |
+      You are the synthesis agent. Combine the efficiency and info-flow analysis
+      findings into a ranked list of improvement suggestions for the workflow YAML.
+
+      **Efficiency Findings:**
+      $analyze-efficiency.output
+
+      **Info-Flow Findings:**
+      $analyze-info-flow.output
+
+      **Run Log (for context):**
+      $load-run-data.output
+
+      **Your task:**
+      1. Identify the workflow name and its file path (e.g., `.archon/workflows/defaults/archon-X.yaml`)
+      2. For each finding, produce a concrete, minimal YAML diff or prose edit instruction
+      3. Rank suggestions by impact (HIGH / MEDIUM / LOW)
+      4. Omit findings that are already addressed or whose suggested change would break other nodes
+      5. Produce a human-readable summary that can be approved or rejected at an approval gate
+
+      Format your output as:
+      ```
+      WORKFLOW: <workflow-name>
+      FILE: <relative path to yaml file>
+
+      SUGGESTIONS (ranked by impact):
+
+      [HIGH] <node-id>: <one-line description>
+      Evidence: <specific log metric or quote>
+      Change:
+        Before: <yaml snippet>
+        After:  <yaml snippet>
+
+      [MEDIUM] ...
+
+      [LOW] ...
+
+      SUMMARY: <2-3 sentence overview of the run quality and top recommendation>
+      ```
+    model: sonnet
+    allowed_tools: []
+    depends_on: [analyze-efficiency, analyze-info-flow]
+    trigger_rule: one_success
+    context: fresh
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 4: HUMAN APPROVAL GATE
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: approve-changes
+    approval:
+      message: |
+        Review the improvement suggestions above for the workflow run.
+        Approve to apply all HIGH-priority suggestions, or provide specific
+        feedback in your comment to select a subset (e.g., "apply only suggestion 1 and 3").
+        Reject to discard all suggestions.
+      capture_response: true
+    depends_on: [synthesize]
+
+  # ═══════════════════════════════════════════════════════════════
+  # PHASE 5: APPLY CHANGES
+  # ═══════════════════════════════════════════════════════════════
+
+  - id: apply-and-validate
+    prompt: |
+      Apply the approved improvement suggestions to the workflow YAML file.
+
+      **Suggestions to apply:**
+      $synthesize.output
+
+      **Reviewer comment (may narrow which suggestions to apply):**
+      $approve-changes.output
+
+      **Instructions:**
+      1. Read the workflow file identified in the suggestions with the Read tool
+      2. Apply only the changes that are approved (all HIGH suggestions unless the reviewer
+         restricted to a subset via their comment)
+      3. Make minimal, surgical edits — do not reformat or reorganize unrelated sections
+      4. After editing, run validation:
+         ```bash
+         bun run cli validate workflows <workflow-name>
+         ```
+         If validation fails, revert the specific change that broke it and explain why.
+      5. If validation passes, run:
+         ```bash
+         bun run generate:bundled
+         ```
+         This embeds the updated YAML into the compiled bundle.
+      6. Run the full suite to confirm no regressions:
+         ```bash
+         bun run type-check && bun run lint
+         ```
+      7. Report which suggestions were applied and which were skipped (with reasons).
+    model: sonnet
+    depends_on: [approve-changes]
